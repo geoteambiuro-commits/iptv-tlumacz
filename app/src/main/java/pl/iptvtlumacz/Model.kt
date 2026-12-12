@@ -80,7 +80,7 @@ val LANG_NAMES = mapOf(
     "uk" to "ukraiński", "cs" to "czeski", "sk" to "słowacki",
 )
 
-/** Typowe halucynacje Whispera przy ciszy lub muzyce. */
+/** Typowe „napisy-widma” modeli mowy przy ciszy lub muzyce — odfiltrowujemy. */
 val HALLUCINATIONS = setOf(
     "thank you.", "thanks for watching.", "thank you for watching.",
     "dziękuję.", "dziękuję za oglądanie.", "...",
@@ -93,17 +93,25 @@ val HALLUCINATIONS = setOf(
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("iptv", Context.MODE_PRIVATE)
 
-    var m3uUrl: String
-        get() = sp.getString("m3u", "") ?: ""
-        set(v) = sp.edit().putString("m3u", v).apply()
+    /** Wszystkie listy kanałów (Xtream, linki M3U, pliki). */
+    var sources: List<Source>
+        get() = Source.listFromJson(sp.getString("sources", "[]") ?: "[]")
+        set(v) = sp.edit().putString("sources", Source.listToJson(v)).apply()
 
-    var openaiKey: String
-        get() = sp.getString("openai", "") ?: ""
-        set(v) = sp.edit().putString("openai", v).apply()
+    /** Id aktywnej listy ("" gdy brak). */
+    var activeSourceId: String
+        get() = sp.getString("activeSource", "") ?: ""
+        set(v) = sp.edit().putString("activeSource", v).apply()
 
-    var anthropicKey: String
-        get() = sp.getString("anthropic", "") ?: ""
-        set(v) = sp.edit().putString("anthropic", v).apply()
+    /** Klucz Google Gemini — tłumaczenie na żywo. */
+    var geminiKey: String
+        get() = sp.getString("gemini", "") ?: ""
+        set(v) = sp.edit().putString("gemini", v).apply()
+
+    /** Lektor na żywo zamiast samych napisów. */
+    var geminiVoice: Boolean
+        get() = sp.getBoolean("geminiVoice", false)
+        set(v) = sp.edit().putBoolean("geminiVoice", v).apply()
 
     var lang: String
         get() = sp.getString("lang", "auto") ?: "auto"
@@ -122,7 +130,7 @@ class Prefs(context: Context) {
         get() = sp.getInt("subSize", 21)
         set(v) = sp.edit().putInt("subSize", v).apply()
 
-    /** Pozycja napisów: 0 nisko, 1 średnio, 2 wysoko. */
+    /** Pozycja napisów: 3 przy krawędzi, 0 nisko, 1 średnio, 2 wysoko. */
     var subPos: Int
         get() = sp.getInt("subPos", 0)
         set(v) = sp.edit().putInt("subPos", v).apply()
@@ -146,4 +154,23 @@ class Prefs(context: Context) {
     var lastCrash: String
         get() = sp.getString("lastCrash", "") ?: ""
         set(v) = sp.edit().putString("lastCrash", v).commit().let { }
+
+    /**
+     * Jednorazowe porządki po starszych wersjach:
+     * pojedyncza playlista → pierwsza lista na nowej liście źródeł,
+     * klucze Groq/OpenAI/Claude i tryb porcji → usunięte.
+     */
+    fun migrate() {
+        val old = sp.getString("m3u", "") ?: ""
+        if (old.isNotBlank() && sources.isEmpty()) {
+            val x = Xtream.fromLink(old)
+            val draft = if (x != null)
+                Source(type = Source.TYPE_XTREAM, url = x.server, user = x.user, pass = x.pass)
+            else Source(type = Source.TYPE_M3U, url = old.trim())
+            val src = draft.copy(name = SourceStore.defaultName(draft))
+            sources = listOf(src)
+            activeSourceId = src.id
+        }
+        sp.edit().remove("m3u").remove("openai").remove("anthropic").remove("fastMode").apply()
+    }
 }

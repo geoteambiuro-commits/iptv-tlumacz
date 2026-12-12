@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit
  */
 object SettingsSync {
 
-    data class Payload(val m3u: String, val openai: String, val anthropic: String)
+    /** gemini — klucz; sources — listy kanałów jako JSON (bez list z plików). */
+    data class Payload(val gemini: String, val sources: String)
 
     @Volatile private var server: ServerSocket? = null
 
@@ -67,15 +68,13 @@ object SettingsSync {
                         }
                         val json = JSONObject(String(body, 0, read))
                         val payload = Payload(
-                            m3u = json.optString("m3u"),
-                            openai = json.optString("openai"),
-                            anthropic = json.optString("anthropic"),
+                            gemini = json.optString("gemini"),
+                            sources = json.optString("sources", "[]"),
                         )
                         val resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
                         client.getOutputStream().write(resp.toByteArray())
                         client.getOutputStream().flush()
-                        if (payload.openai.isNotBlank() || payload.anthropic.isNotBlank()
-                            || payload.m3u.isNotBlank()) {
+                        if (payload.gemini.isNotBlank() || payload.sources.length > 2) {
                             onReceived(payload)
                         }
                     } catch (e: Exception) {
@@ -97,12 +96,11 @@ object SettingsSync {
     }
 
     /** Wysłanie ustawień (z telefonu) na podany adres TV. */
-    fun send(ip: String, m3u: String, openai: String, anthropic: String): Result<Unit> {
+    fun send(ip: String, gemini: String, sourcesJson: String): Result<Unit> {
         return runCatching {
             val body = JSONObject()
-                .put("m3u", m3u)
-                .put("openai", openai)
-                .put("anthropic", anthropic)
+                .put("gemini", gemini)
+                .put("sources", sourcesJson)
                 .toString()
             val client = OkHttpClient.Builder()
                 .connectTimeout(5, TimeUnit.SECONDS)

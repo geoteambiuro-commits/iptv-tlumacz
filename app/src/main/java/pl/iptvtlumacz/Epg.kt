@@ -23,7 +23,18 @@ object Epg {
     @Volatile private var byId: Map<String, List<Prog>> = emptyMap()
     @Volatile private var idByName: Map<String, String> = emptyMap()
 
+    /** Adres ostatnio wczytanego programu (żeby nie pobierać go dwa razy). */
+    @Volatile var currentUrl: String = ""
+        private set
+
     fun loaded() = byId.isNotEmpty()
+
+    /** Czyści program przy zmianie listy kanałów. */
+    fun clear() {
+        byId = emptyMap()
+        idByName = emptyMap()
+        currentUrl = ""
+    }
 
     /** Pobiera i parsuje EPG. Zwraca liczbę kanałów z programem. */
     fun load(url: String): Result<Int> = runCatching {
@@ -44,6 +55,7 @@ object Epg {
             if (b1 == 0x1F && b2 == 0x8B) input = GZIPInputStream(input)
             parseXml(input)
         }
+        currentUrl = url
         byId.size
     }
 

@@ -1,45 +1,48 @@
-# IPTV Tłumacz — Android (Samsung Galaxy S25 Ultra)
+# IPTV Tłumacz — Android i Android TV
 
-Odtwarzacz IPTV z polskimi napisami tłumaczonymi na żywo.
-Bez serwera — cała ciężka praca w chmurze:
+Odtwarzacz IPTV z polskim tłumaczeniem na żywo (napisy albo lektor) przez Google Gemini.
 
-    strumień IPTV → ExoPlayer → przechwycone audio (6 s porcje)
-                 → OpenAI Whisper API (mowa → tekst)
-                 → Claude API, model Haiku (tekst → polski)
-                 → napisy na ekranie
+    strumień IPTV → ExoPlayer → dźwięk (strumień 100 ms) → Gemini Live → napisy PL / lektor PL
 
-## Wymagane klucze API (wpisujesz w Ustawieniach aplikacji)
+## Listy kanałów
 
-1. **Rozpoznawanie mowy** — jedna z dwóch opcji (aplikacja wykrywa po kluczu):
-   - **Groq — DARMOWE** (zalecane): https://console.groq.com/keys
-     Klucz zaczyna się od gsk_. Darmowy tier: 2000 zapytań/dzień i 7200 s
-     audio/godz. — wystarcza na ok. 3 h oglądania dziennie, bez karty.
-     Model: whisper-large-v3-turbo (lepszy niż whisper-1 z OpenAI).
-   - OpenAI (płatne): https://platform.openai.com/api-keys
-     Klucz sk-..., whisper-1, 0,006 USD/min ≈ 1,5 zł/godz.
-2. **Claude / Anthropic** (tłumaczenie): https://console.anthropic.com
-   Model Haiku — przy napisach grosze za godzinę.
+Aplikacja obsługuje dowolną liczbę list i przełączanie między nimi (dotknij nazwy listy
+na górnym pasku albo ikony ☰):
 
-## Budowa w Android Studio
+- **Xtream Codes** — adres serwera (z portem), login i hasło od dostawcy. Kategorie w kolejności
+  dostawcy, program TV pobierany automatycznie, data ważności konta i liczba urządzeń.
+  Format strumienia: automatycznie / TS / HLS.
+- **Link M3U** — adres playlisty. Link Xtream (`get.php?username=…&password=…`) jest rozpoznawany
+  automatycznie i zapisywany jako konto Xtream.
+- **Plik M3U** — plik `.m3u`/`.m3u8` z pamięci urządzenia; aplikacja zapisuje jego kopię.
+- **Portal MAC (Stalker / MAG)** — adres portalu (zwykle `…/c/`) i adres MAC zarejestrowany
+  u dostawcy. Aplikacja przedstawia się jako dekoder MAG250, sama znajduje adres API portalu,
+  a link do kanału pobiera przy każdym włączeniu (portal wydaje linki jednorazowe).
+  Program TV tylko przez własny adres EPG w opcjach zaawansowanych.
 
-1. Otwórz folder projektu (File → Open).
-2. Poczekaj na synchronizację Gradle (AGP 8.5.2, Kotlin 2.0.20, compileSdk 35).
-   Jeśli Studio zapyta o Gradle wrapper — pozwól mu pobrać Gradle 8.7.
-3. Włącz debugowanie USB na S25 Ultra (Opcje programisty), podłącz kabel,
-   Run ▶ na urządzeniu.
+Opcje zaawansowane każdej listy: własny adres programu TV (EPG) i User-Agent.
+Przy zapisie lista jest sprawdzana (połączenie i wczytanie kanałów) — błędne dane nie trafią na listę.
+Wczytane kanały są zapamiętywane, więc aplikacja startuje od razu i odświeża listę w tle (co 6 h).
 
-## Użycie
+## Tłumaczenie
 
-1. Ustawienia → wklej oba klucze API.
-2. Wklej adres playlisty M3U → Wczytaj.
-3. Wybierz kanał. Język wykrywany z nazwy/grupy (ARD→DE, Rai→IT, TF1→FR...),
-   można też ustawić ręcznie w Ustawieniach.
-4. Napisy: polska linia na żółto, oryginał mniejszy nad nią (do wyłączenia).
+Klucz Gemini (darmowy do wygenerowania na aistudio.google.com/apikey) wpisujesz w Ustawieniach.
+Bez klucza kanały grają normalnie, tylko bez tłumaczenia.
 
-## Uwagi techniczne
+- napisy: ok. 1,3 zł za godzinę oglądania,
+- lektor na żywo (polski głos, oryginał przyciszany): ok. 9 zł za godzinę.
 
-- Audio przechwytywane przez TeeAudioProcessor w torze DefaultAudioSink —
-  działa dla programowej ścieżki dźwięku (domyślnej). Strumienie DRM odpadną.
-- Porcje 6 s → opóźnienie napisów względem mowy ok. 7–10 s.
-- Cisza jest pomijana lokalnie (bez wywołań API).
-- Gdy sieć nie nadąża, najstarsze porcje są porzucane (napisy nie "uciekają").
+## Telefon → telewizor
+
+Ustawienia → „Odbierz (TV)” na telewizorze, „Wyślij na TV” na telefonie (ta sama sieć Wi-Fi).
+Przesyłany jest klucz Gemini i listy Xtream, M3U i MAC; listy z plików zostają na urządzeniu.
+
+## Budowanie
+
+GitHub Actions (`.github/workflows/build.yml`) buduje APK przy każdym commicie — pobierasz go
+z zakładki Actions → Artifacts.
+
+Zasady wgrywania zmian:
+- zmienione pliki `.kt` wgrywaj **jednym commitem** (inaczej pośrednie buildy będą czerwone),
+- **nigdy nie podmieniaj `app/debug.keystore`** — dzięki niemu aktualizacje instalują się na wierzch
+  bez utraty list, kluczy i ulubionych.
