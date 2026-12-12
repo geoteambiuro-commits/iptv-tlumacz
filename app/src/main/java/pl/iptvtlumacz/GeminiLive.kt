@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.util.Base64
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -17,13 +18,14 @@ import java.util.concurrent.TimeUnit
 /**
  * Gemini Live API — strumieniowe tłumaczenie przez WebSocket.
  *
- * Dwa tryby:
- *  SUBTITLES — model gemini-4-live, audio wejściowe → polski TEKST (napisy).
- *              Tanio (~0,005 USD/min) i szybko (~1 s).
- *  VOICE     — model gemini-4-live-translate, audio → polskie AUDIO (lektor na żywo)
- *              plus transkrypcja. Drożej (~0,037 USD/min), start ~1,8 s.
+ * Oba tryby używają modelu gemini-4-live-translate (mowa → polska mowa + transkrypcja).
+ * Modele Live z natywnym dźwiękiem odpowiadają zawsze dźwiękiem (responseModalities
+ * musi być AUDIO), a tekst przychodzi jako outputTranscription.
+ *  SUBTITLES — pokazujemy tylko transkrypcję tłumaczenia (napisy), dźwięku nie odtwarzamy.
+ *  VOICE     — dodatkowo odtwarzamy polski głos (lektor na żywo).
  *
- * Audio wysyłamy w porcjach po 100 ms jako PCM 16-bit 16 kHz (zalecenie Google).
+ * Audio wysyłamy w porcjach po 100 ms jako PCM 16-bit 16 kHz (realtimeInput.audio).
+ * Diagnostyka: adb logcat -s IptvTlumacz
  */
 class GeminiLive(
     private val mode: Mode,
@@ -39,6 +41,8 @@ class GeminiLive(
         const val IN_RATE = 16000
         const val OUT_RATE = 24000          // Live API zwraca audio 24 kHz
         const val CHUNK_MS = 100
+        const val TAG = "IptvTlumacz"
+        private const val MODEL = "gemini-4-live-translate"
         private const val HOST =
             "wss://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -58,20 +62,22 @@ class GeminiLive(
     private val pending = java.io.ByteArrayOutputStream()
     private val chunkBytes = IN_RATE * 2 * CHUNK_MS / 1000
 
-    private val model = when (mode) {
-        Mode.SUBTITLES -> "gemini-4-live"
-        Mode.VOICE -> "gemini-4-live-translate"
-    }
+    @Volatile private var sentChunks = 0L
+    @Volatile private var gotTranscript = false
 
     fun connect() {
         if (apiKey.isBlank()) {
             onStatus("Uzupełnij klucz Gemini w ustawieniach"); return
         }
         closed = false
+        sentChunks = 0; gotTranscript = false
+        Log.i(TAG, "Gemini: łączę, model=$MODEL, tryb=$mode")
+        onStatus("Gemini: łączę…")
         val req = Request.Builder().url("$HOST?key=$apiKey").build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(TAG, "Gemini: połączono (HTTP ${response.code}), wysyłam setup")
                 webSocket.send(setupMessage().toString())
             }
 
@@ -82,49 +88,45 @@ class GeminiLive(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 ready = false
-                if (!closed) onStatus("Gemini: ${t.message ?: "błąd połączenia"}")
+                val body = runCatching { response?.body?.string()?.take(400) }.getOrNull()
+                Log.e(TAG, "Gemini: błąd połączenia, HTTP ${response?.code}, body=$body", t)
+                if (!closed) {
+                    val httpInfo = response?.code?.let { " (HTTP $it)" } ?: ""
+                    onStatus("Gemini: ${t.message ?: "błąd połączenia"}$httpInfo")
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.w(TAG, "Gemini: serwer zamyka połączenie, kod=$code, powód=$reason")
+                webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 ready = false
-                if (!closed && reason.isNotBlank()) onStatus("Gemini: $reason")
+                Log.w(TAG, "Gemini: zamknięto, kod=$code, powód=$reason")
+                if (!closed) onStatus("Gemini: rozłączono (kod $code) ${reason.take(150)}")
             }
         })
         if (mode == Mode.VOICE) startTrack()
     }
 
+    /**
+     * Setup wg dokumentacji Live API: translationConfig siedzi w generationConfig
+     * (pola targetLanguageCode, echoTargetLanguage), transkrypcje na najwyższym poziomie.
+     * Język źródłowy model rozpoznaje sam (srcLang nie jest wysyłany).
+     */
     private fun setupMessage(): JSONObject {
-        val setup = JSONObject().put("model", "models/$model")
-        if (mode == Mode.SUBTITLES) {
-            val srcName = LANG_NAMES[srcLang] ?: "obcy"
-            setup.put("generationConfig", JSONObject()
-                .put("responseModalities", JSONArray().put("TEXT"))
-                .put("temperature", 0.2))
-            val instr =
-                "Słyszysz ścieżkę dźwiękową programu telewizyjnego w języku ($srcName). " +
-                "Na bieżąco podawaj WYŁĄCZNIE polskie tłumaczenie wypowiadanych kwestii, " +
-                "jako gotowe napisy: krótkimi, naturalnymi zdaniami, bez komentarzy, " +
-                "bez opisu dźwięków i bez cudzysłowów. Nie powtarzaj tego, co już " +
-                "przetłumaczyłeś. Pomijaj muzykę i dźwięki tła."
-            setup.put("systemInstruction", JSONObject()
-                .put("parts", JSONArray().put(JSONObject().put("text", instr))))
-        } else {
-            // Tryb lektora: natywne tłumaczenie mowa→mowa + transkrypcje obu stron
-            val tc = JSONObject().put("targetLanguage", "pl-PL")
-            if (srcLang != "auto") tc.put("sourceLanguage", bcp47(srcLang))
-            setup.put("translationConfig", tc)
-            setup.put("inputAudioTranscription", JSONObject())
-            setup.put("outputAudioTranscription", JSONObject())
-        }
+        val gen = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put("translationConfig", JSONObject()
+                .put("targetLanguageCode", "pl")
+                .put("echoTargetLanguage", false))
+        val setup = JSONObject()
+            .put("model", "models/$MODEL")
+            .put("generationConfig", gen)
+            .put("inputAudioTranscription", JSONObject())
+            .put("outputAudioTranscription", JSONObject())
         return JSONObject().put("setup", setup)
-    }
-
-    private fun bcp47(code: String) = when (code) {
-        "de" -> "de-DE"; "it" -> "it-IT"; "en" -> "en-US"
-        "fr" -> "fr-FR"; "es" -> "es-ES"; "pt" -> "pt-PT"
-        "nl" -> "nl-NL"; "tr" -> "tr-TR"; "ru" -> "ru-RU"
-        "uk" -> "uk-UA"; "cs" -> "cs-CZ"; "sk" -> "sk-SK"
-        else -> code
     }
 
     /** Sklejamy strumień w porcje po 100 ms i wysyłamy. */
@@ -151,10 +153,13 @@ class GeminiLive(
     private fun sendChunk(sock: WebSocket, chunk: ByteArray) {
         val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
         val msg = JSONObject().put("realtimeInput", JSONObject()
-            .put("mediaChunks", JSONArray().put(JSONObject()
+            .put("audio", JSONObject()
                 .put("mimeType", "audio/pcm;rate=$IN_RATE")
-                .put("data", b64))))
+                .put("data", b64)))
         runCatching { sock.send(msg.toString()) }
+        sentChunks++
+        if (sentChunks == 1L || sentChunks % 600 == 0L)   // co ok. minutę
+            Log.d(TAG, "Gemini: wysłano $sentChunks porcji audio (po $CHUNK_MS ms)")
     }
 
     private val lastText = StringBuilder()
@@ -164,8 +169,16 @@ class GeminiLive(
 
         if (json.has("setupComplete")) {
             ready = true
+            Log.i(TAG, "Gemini: setupComplete, tłumaczenie aktywne")
+            onStatus("Tłumaczenie aktywne — napisy pojawią się, gdy ktoś zacznie mówić")
             return
         }
+        json.optJSONObject("error")?.let { err ->
+            Log.e(TAG, "Gemini: błąd serwera: $err")
+            onStatus("Gemini: ${err.optString("message").ifBlank { err.toString() }.take(150)}")
+            return
+        }
+        if (json.has("goAway")) Log.w(TAG, "Gemini: goAway ${json.opt("goAway")}")
         val sc = json.optJSONObject("serverContent") ?: return
 
         // Transkrypcja oryginału (tryb lektora)
@@ -183,17 +196,24 @@ class GeminiLive(
                         val pcm = runCatching {
                             Base64.decode(d.optString("data"), Base64.DEFAULT)
                         }.getOrNull()
-                        if (pcm != null && pcm.isNotEmpty()) playVoice(pcm)
+                        // Lektor tylko w trybie VOICE; w trybie napisów dźwięk pomijamy
+                        if (mode == Mode.VOICE && pcm != null && pcm.isNotEmpty()) playVoice(pcm)
                     }
                 }
             }
         }
         sc.optJSONObject("outputTranscription")?.optString("text")
-            ?.takeIf { it.isNotBlank() }?.let { lastText.append(it) }
+            ?.takeIf { it.isNotBlank() }?.let {
+                if (!gotTranscript) { gotTranscript = true; Log.i(TAG, "Gemini: pierwszy tekst tłumaczenia") }
+                lastText.append(it)
+            }
 
-        // Koniec wypowiedzi → pokaż napis
+        // Koniec wypowiedzi albo koniec zdania → pokaż napis.
+        // Tłumaczenie strumieniowe rzadko wysyła turnComplete, więc dzielimy też po zdaniach.
         val done = sc.optBoolean("turnComplete") || sc.optBoolean("generationComplete")
-        if (done || lastText.length > 120) {
+        val tail = lastText.trimEnd()
+        val sentenceEnd = tail.length > 25 && tail.last() in ".!?…"
+        if (done || sentenceEnd || lastText.length > 120) {
             val pl = lastText.toString().trim()
             val orig = origBuf.toString().trim()
             lastText.setLength(0); origBuf.setLength(0)

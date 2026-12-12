@@ -1,6 +1,7 @@
 package pl.iptvtlumacz
 
 import android.content.Context
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -43,6 +44,9 @@ class AudioEngine(
             inRate = sampleRateHz
             inChannels = channelCount
             pcm16 = encoding == C.ENCODING_PCM_16BIT
+            Log.i(GeminiLive.TAG, "Audio: $sampleRateHz Hz, kanały=$channelCount, encoding=$encoding, pcm16=$pcm16")
+            if (!pcm16 && gemini != null)
+                onStatus("Tłumaczenie: nieobsługiwany format dźwięku kanału (kod $encoding)")
         }
 
         override fun handleBuffer(buffer: ByteBuffer) {

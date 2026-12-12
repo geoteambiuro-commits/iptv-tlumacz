@@ -1040,7 +1040,7 @@ fun SettingsDialog(
                     Column {
                         Text("Lektor na żywo (zamiast samych napisów)", fontSize = 14.sp)
                         Text(if (geminiVoice) "polski głos czyta na oryginał, ok. 9 zł/godz."
-                             else "same napisy, ok. 1,3 zł/godz.",
+                             else "same napisy, bez głosu (ten sam model co lektor, koszt podobny)",
                             color = Dim, fontSize = 12.sp)
                     }
                 }
