@@ -13,6 +13,8 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 /**
@@ -41,7 +43,11 @@ class GeminiLive(
         const val IN_RATE = 16000
         const val OUT_RATE = 24000          // Live API zwraca audio 24 kHz
         const val CHUNK_MS = 100
-        private const val PARTIAL_MS = 200L   // jak często odświeżać napis w trakcie zdania
+        // Napisy pokazujemy całymi fragmentami (bez dopisywania słów do widocznego napisu):
+        private const val PAUSE_MS = 700L     // pauza w tłumaczeniu → pokaż to, co jest
+        private const val CLAUSE_MIN = 30     // przecinek/średnik po min. tylu znakach → pokaż
+        private const val MAX_CHARS = 90      // za długi fragment → tnij na spacji…
+        private const val SPLIT_AT = 70       // …przed tym znakiem
         const val TAG = "IptvTlumacz"
         private const val MODEL = "gemini-4-live-translate"
         private const val HOST =
@@ -72,6 +78,12 @@ class GeminiLive(
         }
         closed = false
         sentChunks = 0; gotTranscript = false
+        ticker?.shutdownNow()
+        ticker = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "napisy").apply { isDaemon = true }
+        }.also {
+            it.scheduleWithFixedDelay({ runCatching { onTick() } }, 150, 150, TimeUnit.MILLISECONDS)
+        }
         Log.i(TAG, "Gemini: łączę, model=$MODEL, tryb=$mode")
         onStatus("Gemini: łączę…")
         val req = Request.Builder().url("$HOST?key=$apiKey").build()
@@ -187,15 +199,19 @@ class GeminiLive(
         // Transkrypcja oryginału
         sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }
             ?.let {
-                if (origBuf.isEmpty()) origStartMs = now
-                origBuf.append(it)
+                synchronized(bufLock) {
+                    if (origBuf.isEmpty()) origStartMs = now
+                    origBuf.append(it)
+                }
             }
 
         // Tekst tłumaczenia: z modelTurn (napisy) lub outputTranscription (lektor)
         sc.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
             for (i in 0 until parts.length()) {
                 val p = parts.getJSONObject(i)
-                p.optString("text").takeIf { it.isNotBlank() }?.let { lastText.append(it) }
+                p.optString("text").takeIf { it.isNotBlank() }?.let {
+                    synchronized(bufLock) { lastText.append(it); lastTextMs = now }
+                }
                 // Audio lektora
                 p.optJSONObject("inlineData")?.let { d ->
                     if (d.optString("mimeType").startsWith("audio/")) {
@@ -211,34 +227,57 @@ class GeminiLive(
         sc.optJSONObject("outputTranscription")?.optString("text")
             ?.takeIf { it.isNotBlank() }?.let {
                 if (!gotTranscript) { gotTranscript = true; Log.i(TAG, "Gemini: pierwszy tekst tłumaczenia") }
-                if (lastText.isEmpty() && origStartMs > 0) {
-                    // Opóźnienie modelu: od pierwszego słowa oryginału do pierwszego słowa tłumaczenia
-                    Log.d(TAG, "Gemini: opóźnienie tłumaczenia ${now - origStartMs} ms")
+                synchronized(bufLock) {
+                    if (lastText.isEmpty() && origStartMs > 0) {
+                        // Opóźnienie modelu: od pierwszego słowa oryginału do pierwszego słowa tłumaczenia
+                        Log.d(TAG, "Gemini: opóźnienie tłumaczenia ${now - origStartMs} ms")
+                    }
+                    lastText.append(it)
+                    lastTextMs = now
                 }
-                lastText.append(it)
             }
 
         val done = sc.optBoolean("turnComplete") || sc.optBoolean("generationComplete")
-        val tail = lastText.trimEnd()
-        val sentenceEnd = tail.length > 25 && tail.last() in ".!?…"
-        if (done || sentenceEnd || lastText.length > 120) {
-            // Koniec zdania → ostateczny napis, następny zaczyna się od nowa
-            val pl = lastText.toString().trim()
-            val orig = origBuf.toString().trim()
-            lastText.setLength(0); origBuf.setLength(0); origStartMs = 0
-            if (pl.length > 1 && pl.lowercase() !in HALLUCINATIONS)
-                onSubtitle(orig, pl)
-            lastPartialMs = now
-        } else if (lastText.isNotBlank() && now - lastPartialMs >= PARTIAL_MS) {
-            // Napisy na żywo: pokazuj tłumaczenie od razu, słowo po słowie,
-            // zamiast czekać na całe zdanie
-            onSubtitle(origBuf.toString().trim(), lastText.toString().trim())
-            lastPartialMs = now
+        synchronized(bufLock) {
+            val t = lastText.trimEnd()
+            when {
+                t.isEmpty() -> {}
+                done -> emit(lastText.length)
+                // koniec zdania
+                t.length >= 12 && t.last() in ".!?…" -> emit(lastText.length)
+                // koniec członu zdania (przecinek, średnik, dwukropek, myślnik)
+                t.length >= CLAUSE_MIN && t.last() in ",;:—" -> emit(lastText.length)
+                // bardzo długi fragment bez przecinka: tnij na ostatniej spacji
+                lastText.length >= MAX_CHARS -> {
+                    val sp = lastText.lastIndexOf(" ", SPLIT_AT)
+                    emit(if (sp >= 20) sp else SPLIT_AT)
+                }
+            }
         }
     }
 
+    /** Co 150 ms: jeśli tłumaczenie ucichło na PAUSE_MS, pokaż zebrany fragment. */
+    private fun onTick() {
+        synchronized(bufLock) {
+            if (lastText.isNotBlank() && System.currentTimeMillis() - lastTextMs >= PAUSE_MS)
+                emit(lastText.length)
+        }
+    }
+
+    /** Pokazuje pierwsze [cut] znaków jako jeden gotowy napis (wołać pod bufLock). */
+    private fun emit(cut: Int) {
+        val c = cut.coerceIn(0, lastText.length)
+        val pl = lastText.substring(0, c).trim()
+        lastText.delete(0, c)
+        val orig = origBuf.toString().trim()
+        origBuf.setLength(0); origStartMs = 0
+        if (pl.length > 1 && pl.lowercase() !in HALLUCINATIONS) onSubtitle(orig, pl)
+    }
+
+    private val bufLock = Any()
+    @Volatile private var lastTextMs = 0L
     private var origStartMs = 0L
-    private var lastPartialMs = 0L
+    private var ticker: ScheduledExecutorService? = null
 
     private val origBuf = StringBuilder()
 
@@ -287,6 +326,7 @@ class GeminiLive(
         runCatching { track?.stop(); track?.release() }
         track = null
         synchronized(pending) { pending.reset() }
-        lastText.setLength(0); origBuf.setLength(0)
+        ticker?.shutdownNow(); ticker = null
+        synchronized(bufLock) { lastText.setLength(0); origBuf.setLength(0) }
     }
 }
