@@ -19,12 +19,13 @@ import java.nio.ByteOrder
 data class EngineConfig(
     val lang: String,           // "auto" lub kod języka
     val geminiKey: String,
-    val geminiVoice: Boolean,   // true = lektor na żywo, false = napisy
+    val mode: String,           // live = napisy na żywo, cheap = napisy oszczędne, voice = lektor
 )
 
 /**
  * Odtwarzacz z podsłuchem dźwięku:
- * ExoPlayer → TeeAudioProcessor → mono 16 kHz → Gemini Live (strumień) → napisy / lektor.
+ * ExoPlayer → TeeAudioProcessor → mono 16 kHz → Gemini Live (strumień) → napisy / lektor,
+ * albo w trybie oszczędnym → porcje 4 s do Gemini Flash-Lite → napisy.
  */
 @OptIn(UnstableApi::class)
 class AudioEngine(
@@ -38,6 +39,7 @@ class AudioEngine(
     @Volatile private var inChannels = 2
     @Volatile private var pcm16 = true
     @Volatile private var gemini: GeminiLive? = null
+    @Volatile private var cheap: GeminiCheap? = null
 
     private val sink = object : TeeAudioProcessor.AudioBufferSink {
         override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
@@ -45,16 +47,19 @@ class AudioEngine(
             inChannels = channelCount
             pcm16 = encoding == C.ENCODING_PCM_16BIT
             Log.i(GeminiLive.TAG, "Audio: $sampleRateHz Hz, kanały=$channelCount, encoding=$encoding, pcm16=$pcm16")
-            if (!pcm16 && gemini != null)
+            if (!pcm16 && (gemini != null || cheap != null))
                 onStatus("Tłumaczenie: nieobsługiwany format dźwięku kanału (kod $encoding)")
         }
 
         override fun handleBuffer(buffer: ByteBuffer) {
-            val live = gemini ?: return
-            if (!pcm16) return
+            val live = gemini
+            val eco = cheap
+            if ((live == null && eco == null) || !pcm16) return
             val bytes = ByteArray(buffer.remaining())
             buffer.get(bytes)
-            live.feed(toMono16k(bytes, inRate, inChannels))
+            val mono = toMono16k(bytes, inRate, inChannels)
+            live?.feed(mono)
+            eco?.feed(mono)
         }
     }
 
@@ -88,8 +93,17 @@ class AudioEngine(
             onStatus("Dodaj klucz Gemini w Ustawieniach, aby włączyć tłumaczenie")
             return
         }
+        if (cfg.mode == "cheap") {
+            cheap = GeminiCheap(
+                apiKey = cfg.geminiKey,
+                srcLang = cfg.lang,
+                onSubtitle = onSubtitle,
+                onStatus = onStatus,
+            ).also { it.connect() }
+            return
+        }
         gemini = GeminiLive(
-            mode = if (cfg.geminiVoice) GeminiLive.Mode.VOICE else GeminiLive.Mode.SUBTITLES,
+            mode = if (cfg.mode == "voice") GeminiLive.Mode.VOICE else GeminiLive.Mode.SUBTITLES,
             apiKey = cfg.geminiKey,
             srcLang = cfg.lang,
             onSubtitle = onSubtitle,
@@ -101,6 +115,8 @@ class AudioEngine(
     fun stop() {
         gemini?.close()
         gemini = null
+        cheap?.close()
+        cheap = null
     }
 }
 

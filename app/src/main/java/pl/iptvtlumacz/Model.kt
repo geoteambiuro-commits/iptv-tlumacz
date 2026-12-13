@@ -113,6 +113,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("geminiVoice", false)
         set(v) = sp.edit().putBoolean("geminiVoice", v).apply()
 
+    /** Tryb tłumaczenia: live = napisy na żywo, cheap = napisy oszczędne, voice = lektor. */
+    var trMode: String
+        get() = sp.getString("trMode", null) ?: if (geminiVoice) "voice" else "live"
+        set(v) = sp.edit().putString("trMode", v).putBoolean("geminiVoice", v == "voice").apply()
+
     var lang: String
         get() = sp.getString("lang", "auto") ?: "auto"
         set(v) = sp.edit().putString("lang", v).apply()

@@ -188,7 +188,7 @@ fun App() {
     val engine = remember {
         AudioEngine(
             context = context,
-            config = { EngineConfig(prefs.lang, prefs.geminiKey, prefs.geminiVoice) },
+            config = { EngineConfig(prefs.lang, prefs.geminiKey, prefs.trMode) },
             onSubtitle = { o, p -> subOrig = o; subPl = p; subStamp = System.currentTimeMillis() },
             onStatus = { status = it },
             onVoiceActive = { speaking -> lectorSpeaking = speaking },
@@ -203,7 +203,7 @@ fun App() {
 
     // Lektor mówi → przycisz oryginalną ścieżkę (jak w telewizyjnym lektorze)
     LaunchedEffect(lectorSpeaking, player) {
-        player?.volume = if (lectorSpeaking && prefs.geminiVoice) 0.22f else 1f
+        player?.volume = if (lectorSpeaking && prefs.trMode == "voice") 0.22f else 1f
     }
 
     // Komunikaty znikają same po 6 s
@@ -986,7 +986,7 @@ fun SettingsDialog(
     onClose: () -> Unit,
 ) {
     var gemini by remember { mutableStateOf(prefs.geminiKey) }
-    var geminiVoice by remember { mutableStateOf(prefs.geminiVoice) }
+    var trMode by remember { mutableStateOf(prefs.trMode) }
     var subSize by remember { mutableIntStateOf(prefs.subSize) }
     var subPos by remember { mutableIntStateOf(prefs.subPos) }
     var subBg by remember { mutableStateOf(prefs.subBg) }
@@ -1004,7 +1004,7 @@ fun SettingsDialog(
         confirmButton = {
             TextButton(onClick = {
                 prefs.geminiKey = gemini.trim()
-                prefs.geminiVoice = geminiVoice
+                prefs.trMode = trMode
                 prefs.subSize = subSize
                 prefs.subPos = subPos
                 prefs.subBg = subBg
@@ -1035,13 +1035,24 @@ fun SettingsDialog(
                 if (gemini.isBlank())
                     Text("Bez klucza kanały grają normalnie, ale bez tłumaczenia.",
                         color = Dim, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = geminiVoice, onCheckedChange = { geminiVoice = it })
-                    Column {
-                        Text("Lektor na żywo (zamiast samych napisów)", fontSize = 14.sp)
-                        Text(if (geminiVoice) "polski głos czyta na oryginał, ok. 9 zł/godz."
-                             else "same napisy, bez głosu (ten sam model co lektor, koszt podobny)",
-                            color = Dim, fontSize = 12.sp)
+                Text("Tryb tłumaczenia:", color = Dim, fontSize = 13.sp)
+                listOf(
+                    Triple("live", "Napisy na żywo",
+                        "opóźnienie ok. 1–2 s, ok. 8 zł za godzinę oglądania"),
+                    Triple("cheap", "Napisy oszczędne",
+                        "opóźnienie ok. 4–6 s, ok. 1 zł za godzinę (Gemini Flash-Lite)"),
+                    Triple("voice", "Lektor na żywo",
+                        "polski głos czyta na przyciszony oryginał, ok. 8 zł za godzinę"),
+                ).forEach { (code, label, hint) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { trMode = code },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = trMode == code, onClick = { trMode = code })
+                        Column {
+                            Text(label, fontSize = 14.sp)
+                            Text(hint, color = Dim, fontSize = 12.sp)
+                        }
                     }
                 }
                 Text("Język kanału:", color = Dim, fontSize = 13.sp)
